@@ -1,0 +1,17 @@
+[Unit]
+Description=SPI OLED Boot and Status Display
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=local-fs-pre.target sysinit.target basic.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Nice=-10
+ExecStart=/usr/bin/python3 /home/rocket/oled_boot.py
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=sysinit.target

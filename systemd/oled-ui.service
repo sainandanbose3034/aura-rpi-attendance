@@ -1,0 +1,13 @@
+[Unit]
+Description=Interactive OLED Menu & Screensaver UI
+After=oled-boot.service network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /home/rocket/oled_ui.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

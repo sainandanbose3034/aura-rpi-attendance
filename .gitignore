@@ -1,0 +1,18 @@
+# Local databases & runtime state (contains student PII & SMTP passwords)
+*.db
+*.db-wal
+*.db-shm
+oled_ui_settings.json
+*.xlsx
+*.csv
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+oled/
+venv/
+.env
+
+# OS & editor files
+.DS_Store
+*.swp

@@ -1,0 +1,13 @@
+[Unit]
+Description=GPIO Hardware Power & OLED Wake Button Controller
+After=multi-user.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /home/rocket/button_control.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
