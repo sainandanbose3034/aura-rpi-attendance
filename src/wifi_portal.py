@@ -23,6 +23,7 @@ app.secret_key = os.urandom(24)
 ap_active = False
 is_connecting = False
 cached_networks = []
+cached_ssid = None
 lock = threading.Lock()
 
 LOGIN_HTML = """
@@ -53,11 +54,7 @@ LOGIN_HTML = """
     <p style="margin-top:16px;"><a href="/wifi" style="color:var(--muted);font-size:13px;">Wi-Fi Network Setup</a></p>
   </div>
   <script>
-    fetch('/api/sync-time', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({epoch: Math.floor(Date.now() / 1000)})
-    });
+    if(!sessionStorage.getItem("ts")){fetch('/api/sync-time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch:Math.floor(Date.now()/1000)})}).then(()=>sessionStorage.setItem("ts","1"));}
   </script>
 </body>
 </html>
@@ -456,11 +453,7 @@ DASHBOARD_HTML = """
   </div>
 
   <script>
-    fetch('/api/sync-time', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({epoch: Math.floor(Date.now() / 1000)})
-    });
+    if(!sessionStorage.getItem("ts")){fetch('/api/sync-time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch:Math.floor(Date.now()/1000)})}).then(()=>sessionStorage.setItem("ts","1"));}
     async function fillLastUid(inputId) {
       const btn = event.target;
       const origText = btn.innerText;
@@ -655,7 +648,9 @@ def background_supervisor():
     while True:
         if not is_connecting:
             iface = get_wifi_iface()
-            if is_client_connected(iface):
+            global cached_ssid
+            cached_ssid = get_active_ssid(iface)
+            if cached_ssid and cached_ssid != AP_CON_NAME:
                 offline_seconds = 0
                 if ap_active:
                     stop_hotspot()
@@ -830,7 +825,7 @@ def index():
         teacher=teacher,
         days=core.DAYS,
         cfg=cfg,
-        wifi_ssid=get_active_ssid(get_wifi_iface()),
+        wifi_ssid=cached_ssid,
     )
 
 
@@ -1024,6 +1019,11 @@ def act_save_settings():
     return redirect("/?tab=teachers&msg=Configuration+saved")
 
 
+@app.route("/favicon.ico")
+def favicon():
+    return "", 204
+
+
 @app.route("/<path:subpath>", methods=["GET", "POST"])
 def captive_portal_catchall(subpath):
     if ap_active:
@@ -1033,4 +1033,4 @@ def captive_portal_catchall(subpath):
 
 if __name__ == "__main__":
     threading.Thread(target=background_supervisor, daemon=True).start()
-    app.run(host="0.0.0.0", port=80, use_reloader=False)
+    app.run(host="0.0.0.0", port=80, threaded=True, use_reloader=False)

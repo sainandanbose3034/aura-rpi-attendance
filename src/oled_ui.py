@@ -47,6 +47,7 @@ BYTE_COLS = [x >> 3 for x in range(128)]
 
 spi_lock = threading.Lock()
 ui_busy = threading.Event()
+stop_evt = threading.Event()
 
 
 # ---------------- Shared SPI0 Hardware Drivers ----------------
@@ -69,6 +70,7 @@ class SharedHardware:
         )
         self.buf = bytearray(1024)
         self.nfc_ready = False
+        self._nfc_err_count = 0
         self._init_oled()
         self._init_pn532()
 
@@ -169,12 +171,11 @@ class SharedHardware:
         self._pn532_xfer(frame)
         self._set(NFC_CS_PIN, True)
 
-    def _pn532_wait_ready(self, timeout=0.012):
+    def _pn532_wait_ready(self, timeout=0.05):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if ui_busy.is_set():
-                return False
             self._set(NFC_CS_PIN, False)
+            time.sleep(0.0002)
             res = self._pn532_xfer([0x02, 0x00])
             self._set(NFC_CS_PIN, True)
             if res[1] == 0x01:
@@ -182,39 +183,97 @@ class SharedHardware:
             time.sleep(0.002)
         return False
 
-    def _pn532_read_frame(self, count=24):
+    def _pn532_read_ack(self):
         self._set(NFC_CS_PIN, False)
-        time.sleep(0.001)
+        time.sleep(0.0005)
+        raw = self._pn532_xfer([0x03] + [0x00] * 6)[1:]
+        self._set(NFC_CS_PIN, True)
+        if raw[:6] == [0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00]:
+            return True
+        if raw[:5] == [0x00, 0xFF, 0x00, 0xFF, 0x00]:
+            return True
+        return False
+
+    def _pn532_read_frame(self, count=48):
+        self._set(NFC_CS_PIN, False)
+        time.sleep(0.0005)
         raw = self._pn532_xfer([0x03] + [0x00] * count)[1:]
         self._set(NFC_CS_PIN, True)
-        for i in range(len(raw) - 6):
+        for i in range(len(raw) - 5):
             if raw[i] == 0x00 and raw[i + 1] == 0xFF:
                 length = raw[i + 2]
-                if length == 0:
+                lcs = raw[i + 3]
+                if length == 0 or ((length + lcs) & 0xFF) != 0:
                     continue
                 data_start = i + 4
                 data_end = data_start + length
-                if data_end <= len(raw):
-                    return raw[data_start:data_end]
+                if data_end + 1 <= len(raw):
+                    data = raw[data_start:data_end]
+                    dcs = raw[data_end]
+                    if ((sum(data) + dcs) & 0xFF) == 0:
+                        return data
         return None
+
+    def _pn532_command(self, payload, resp_timeout=0.15, count=48):
+        self.spi.mode = 0
+        self.spi.max_speed_hz = 2000000
+        self._pn532_write_frame(payload)
+        if not self._pn532_wait_ready(0.05):
+            return None
+        if not self._pn532_read_ack():
+            return None
+        if not self._pn532_wait_ready(resp_timeout):
+            return None
+        return self._pn532_read_frame(count)
+
+    def _init_pn532_locked(self):
+        self.spi.mode = 0
+        self.spi.max_speed_hz = 2000000
+        for _ in range(3):
+            self._set(NFC_CS_PIN, False)
+            time.sleep(0.05)
+            self._pn532_xfer([0x00, 0x00])
+            self._set(NFC_CS_PIN, True)
+            time.sleep(0.05)
+
+            fw = self._pn532_command([0x02], resp_timeout=0.25, count=24)
+            if not (fw and len(fw) >= 6 and fw[0] == 0xD5 and fw[1] == 0x03):
+                continue
+
+            sam = self._pn532_command([0x14, 0x01, 0x14, 0x00], resp_timeout=0.25, count=16)
+            if not (sam and len(sam) >= 2 and sam[0] == 0xD5 and sam[1] == 0x15):
+                continue
+
+            # Limit passive activation retries so InListPassiveTarget completes in ~27ms
+            rf = self._pn532_command([0x32, 0x05, 0xFF, 0x01, 0x01], resp_timeout=0.25, count=16)
+            if not (rf and len(rf) >= 2 and rf[0] == 0xD5 and rf[1] == 0x33):
+                continue
+
+            self._pn532_write_frame([0x32, 0x05, 0xFF, 0x01, 0x02])
+            if self._pn532_wait_ready(0.1): self._pn532_read_frame(16)
+            if self._pn532_wait_ready(0.1): self._pn532_read_frame(16)
+            self.nfc_ready = True
+            self._nfc_err_count = 0
+            print(f"PN532 ready on CE1 (IC=0x{fw[2]:02X} v{fw[3]}.{fw[4]})", flush=True)
+            return True
+
+        self.nfc_ready = False
+        print("PN532 init failed on CE1", flush=True)
+        return False
 
     def _init_pn532(self):
         try:
             with spi_lock:
-                self.spi.max_speed_hz = 1000000
-                self._set(NFC_CS_PIN, False)
-                time.sleep(0.05)
-                self._set(NFC_CS_PIN, True)
-                time.sleep(0.05)
-                self._pn532_write_frame([0x14, 0x01, 0x14, 0x00])
-                if self._pn532_wait_ready(0.25):
-                    self._pn532_read_frame(16)
-                    if self._pn532_wait_ready(0.25):
-                        ack = self._pn532_read_frame(16)
-                        if ack and ack[0] == 0xD5 and ack[1] == 0x15:
-                            self.nfc_ready = True
-        except Exception:
+                return self._init_pn532_locked()
+        except Exception as e:
             self.nfc_ready = False
+            print(f"PN532 init exception: {e}", flush=True)
+            return False
+
+    def ensure_pn532(self):
+        if self.nfc_ready:
+            return True
+        return self._init_pn532()
 
     def poll_nfc_uid(self):
         if not self.nfc_ready or ui_busy.is_set():
@@ -223,21 +282,24 @@ class SharedHardware:
             if ui_busy.is_set():
                 return None
             try:
-                self.spi.max_speed_hz = 1000000
-                self._pn532_write_frame([0x4A, 0x01, 0x00])
-                if not self._pn532_wait_ready(0.012):
+                resp = self._pn532_command([0x4A, 0x01, 0x00], resp_timeout=0.15, count=48)
+                if resp and len(resp) >= 3 and resp[0] == 0xD5 and resp[1] == 0x4B:
+                    self._nfc_err_count = 0
+                    if resp[2] >= 1 and len(resp) >= 8:
+                        uid_len = resp[7]
+                        if 8 + uid_len <= len(resp):
+                            uid_bytes = resp[8:8 + uid_len]
+                            return ":".join(f"{b:02X}" for b in uid_bytes)
                     return None
-                self._pn532_read_frame(12)
-                if not self._pn532_wait_ready(0.012):
-                    return None
-                resp = self._pn532_read_frame(24)
-                if resp and len(resp) >= 8 and resp[0] == 0xD5 and resp[1] == 0x4B and resp[2] >= 1:
-                    uid_len = resp[7]
-                    if 8 + uid_len <= len(resp):
-                        uid_bytes = resp[8:8 + uid_len]
-                        return ":".join(f"{b:02X}" for b in uid_bytes)
-            except Exception:
-                pass
+                self._nfc_err_count += 1
+                if self._nfc_err_count >= 5:
+                    print("PN532 poll stalled, resetting NFC state", flush=True)
+                    self.nfc_ready = False
+            except Exception as e:
+                self._nfc_err_count += 1
+                if self._nfc_err_count >= 5:
+                    print(f"PN532 poll error ({e}), resetting NFC state", flush=True)
+                    self.nfc_ready = False
         return None
 
     def close(self):
@@ -443,21 +505,22 @@ def read_health():
 
 
 def telemetry_worker():
-    while True:
+    while not stop_evt.is_set():
         ssid, ip, is_ap, rssi, sig_pct, saved = read_network()
         net["ssid"], net["ip"], net["ap"] = ssid, ip, is_ap
         net["rssi"], net["signal_pct"], net["saved"] = rssi, sig_pct, saved
         net["stamp"] = time.time()
         read_health()
         sync_attendance_state()
-        refresh_evt.wait(2.5)
-        refresh_evt.clear()
+        if refresh_evt.wait(2.5):
+            refresh_evt.clear()
 
 
 def nfc_worker():
     last_uid = None
     last_uid_time = 0.0
-    while True:
+    last_reinit = 0.0
+    while not stop_evt.is_set():
         now = time.time()
         enroll_until = float(core.get_config("enroll_scan_until", "0") or 0)
         confirming = now < ui["teacher_confirm_until"]
@@ -468,9 +531,13 @@ def nfc_worker():
             ui["last_enroll_seen"] = enroll_until
             events.put(("enroll_popup",))
 
+        if not hw.nfc_ready and (now - last_reinit) >= 5.0 and not ui_busy.is_set():
+            last_reinit = now
+            hw.ensure_pn532()
+
         if hw.nfc_ready and (window_open or confirming or enrolling) and not ui_busy.is_set():
             uid = hw.poll_nfc_uid()
-            if uid and (uid != last_uid or (now - last_uid_time) > 1.8):
+            if uid and (uid != last_uid or (now - last_uid_time) > 1.2):
                 last_uid = uid
                 last_uid_time = now
                 if enrolling:
@@ -492,10 +559,10 @@ def nfc_worker():
                     events.put(("nfc_popup", title, f"{line1} ({line2})"))
             elif not uid and (now - last_uid_time) > 1.0:
                 last_uid = None
-            time.sleep(0.06)
+            stop_evt.wait(0.06)
         else:
             last_uid = None
-            time.sleep(0.15)
+            stop_evt.wait(0.15)
 
 
 def uptime_text():
@@ -1050,7 +1117,7 @@ def button_poller(btn_req):
     pins = {PAGE_PIN: "page", NAV_PIN: "nav", OK_PIN: "ok", HOTKEY_PIN: "hotkey"}
     prev = {p: btn_req.get_value(p) for p in pins}
     last_press = {p: 0.0 for p in pins}
-    while True:
+    while not stop_evt.is_set():
         now = time.time()
         for p, ev_name in pins.items():
             val = btn_req.get_value(p)
@@ -1059,7 +1126,7 @@ def button_poller(btn_req):
                 ui_busy.set()
                 events.put(ev_name)
             prev[p] = val
-        time.sleep(0.005)
+        stop_evt.wait(0.005)
 
 
 def on_term(signum, frame):
@@ -1081,9 +1148,13 @@ def main():
         },
     )
 
-    threading.Thread(target=button_poller, args=(btn_req,), daemon=True).start()
-    threading.Thread(target=telemetry_worker, daemon=True).start()
-    threading.Thread(target=nfc_worker, daemon=True).start()
+    workers = [
+        threading.Thread(target=button_poller, args=(btn_req,), daemon=True),
+        threading.Thread(target=telemetry_worker, daemon=True),
+        threading.Thread(target=nfc_worker, daemon=True),
+    ]
+    for w in workers:
+        w.start()
 
     try:
         while True:
@@ -1192,6 +1263,10 @@ def main():
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
+        stop_evt.set()
+        refresh_evt.set()
+        for w in workers:
+            w.join(timeout=0.5)
         try:
             btn_req.release()
         except Exception:
