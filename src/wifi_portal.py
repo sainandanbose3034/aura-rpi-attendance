@@ -18,6 +18,14 @@ AP_PASS = "raspberry"
 DISCONNECT_GRACE_SEC = 20
 
 app = Flask(__name__)
+_TMPL_CACHE = {}
+def _render_cached(tpl_str, **ctx):
+    t = _TMPL_CACHE.get(tpl_str)
+    if t is None:
+        t = app.jinja_env.from_string(tpl_str)
+        _TMPL_CACHE[tpl_str] = t
+    return t.render(**ctx)
+
 app.secret_key = os.urandom(24)
 
 ap_active = False
@@ -690,7 +698,7 @@ def trigger_ap_now():
 def sync_time():
     data = request.get_json(silent=True) or {}
     epoch = data.get("epoch")
-    if isinstance(epoch, (int, float)) and epoch > 1700000000:
+    if isinstance(epoch, (int, float)) and epoch > 1700000000 and abs(time.time() - epoch) > 60:
         subprocess.run(["date", "-s", f"@{int(epoch)}"], capture_output=True)
     return jsonify({"ok": True})
 
@@ -727,7 +735,7 @@ def login():
             session["authed"] = True
             return redirect("/")
         err = "Invalid PIN"
-    return render_template_string(LOGIN_HTML, err=err, teacher_title=teacher_title, theme=theme)
+    return _render_cached(LOGIN_HTML, err=err, teacher_title=teacher_title, theme=theme)
 
 
 @app.route("/logout")
@@ -751,7 +759,7 @@ def wifi_setup():
     if request.args.get("rescan") == "1" or not cached_networks:
         if not ap_active:
             scan_while_client(iface)
-    return render_template_string(WIFI_HTML, networks=cached_networks, saved_networks=saved, theme=theme)
+    return _render_cached(WIFI_HTML, networks=cached_networks, saved_networks=saved, theme=theme)
 
 
 @app.route("/")
@@ -803,7 +811,7 @@ def index():
         "report_email", "smtp_user", "smtp_pass", "auto_email_time", "auto_email_enabled", "dashboard_pin", "b5_action"
     )}
 
-    return render_template_string(
+    return _render_cached(
         DASHBOARD_HTML,
         tab=tab,
         msg=msg,
